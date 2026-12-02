@@ -8,6 +8,7 @@
         "watch": "rollup -c -w"
     },
     "license": "MIT",
+    "repository": "https://github.com/jmedina21/deck-as-controller",
     "devDependencies": {
         "@decky/rollup": "^1.0.2",
         "@decky/ui": "^4.11.0",

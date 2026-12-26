@@ -560,7 +560,7 @@ function Content() {
                     <PanelSectionRow>
                         <ToggleField
                             label="Keep the Deck awake while connected"
-                            description="Turns off the Deck's sleep timer while connected, it doesn't see you using it otherwise."
+                            description="Turns off the Deck's sleep and screensaver timers while connected, it doesn't see you using it otherwise."
                             checked={s.options.keep_awake}
                             onChange={async (v) =>
                                 setState(await setOption("keep_awake", v))

@@ -8,12 +8,14 @@ import errno
 import fcntl
 import glob
 import os
+import select
 import struct
 import threading
 import time
 from dataclasses import dataclass, fields, replace
 
 VALVE_VID, DECK_PID = "28de", "1205"
+PRODUCT_ID_PREFIX = "12f"
 HID_INTERFACES = (0, 1, 2)  # keyboard, mouse, gamepad
 GAMEPAD_IFACE, GAMEPAD_EP = 2, 0x83
 USBHID = "/sys/bus/usb/drivers/usbhid"
@@ -198,6 +200,19 @@ def find_device() -> str | None:
             continue
     return None
 
+def find_virtual_device() -> str | None:
+    """sysfs path of the virtual Deck controller device"""
+    for dev in glob.glob("/sys/class/hidraw/*"):
+        try:
+            for line in open(f"{dev}/device/uevent").read().lower().splitlines():
+                if line.startswith("hid_id"):
+                    ids = line.split(":")
+                    product_id = ids[2].lstrip("0")
+                    if VALVE_VID in ids[1] and product_id.startswith(PRODUCT_ID_PREFIX) and len(product_id) == 4:
+                        return dev
+        except (OSError, IndexError):
+            continue
+    return None
 
 def rebind_all():
     """Give every Deck controller HID interface back to usbhid. Safe to call anytime."""
@@ -225,6 +240,7 @@ class DeckController:
     def __init__(self):
         self.fd = None
         self.dev = None
+        self.virtual = False
         self.lock = threading.Lock()  # serializes control transfers
         self.rumble_wanted = (0, 0)
         self.rumble_applied = (0, 0)
@@ -234,26 +250,34 @@ class DeckController:
     def grab(self):
         self.dev = find_device()
         if not self.dev:
+            self.dev = find_virtual_device()
+        if not self.dev:
             raise RuntimeError("Steam Deck controller not found")
+        self.virtual = self.dev.startswith("/sys/class/hidraw/")
         name = os.path.basename(self.dev)
-        for i in HID_INTERFACES:
-            iface = f"{name}:1.{i}"
-            if os.path.exists(f"{USBHID}/{iface}"):
-                with open(f"{USBHID}/unbind", "w") as f:
-                    f.write(iface)
-        bus = int(open(f"{self.dev}/busnum").read())
-        devnum = int(open(f"{self.dev}/devnum").read())
         try:
-            self.fd = os.open(f"/dev/bus/usb/{bus:03d}/{devnum:03d}", os.O_RDWR)
-            fcntl.ioctl(self.fd, USBDEVFS_CLAIMINTERFACE, struct.pack("I", GAMEPAD_IFACE))
-            self.configure()
-            threading.Thread(target=self._rumble_loop, daemon=True, name="deck-rumble").start()
+            if self.virtual:
+                self.fd = os.open(f"/dev/{name}", os.O_RDONLY)
+            else:
+                for i in HID_INTERFACES:
+                    iface = f"{name}:1.{i}"
+                    if os.path.exists(f"{USBHID}/{iface}"):
+                        with open(f"{USBHID}/unbind", "w") as f:
+                            f.write(iface)
+                bus = int(open(f"{self.dev}/busnum").read())
+                devnum = int(open(f"{self.dev}/devnum").read())
+                self.fd = os.open(f"/dev/bus/usb/{bus:03d}/{devnum:03d}", os.O_RDWR)
+                fcntl.ioctl(self.fd, USBDEVFS_CLAIMINTERFACE, struct.pack("I", GAMEPAD_IFACE))
+                self.configure()
+                threading.Thread(target=self._rumble_loop, daemon=True, name="deck-rumble").start()
         except Exception:
             self.release()
             raise
 
     def configure(self):
         """Turn off keyboard/mouse emulation and the Steam watchdog; enable raw IMU."""
+        if self.virtual:
+            return
         self._feature(bytes([ID_CLEAR_DIGITAL_MAPPINGS]))
         self._settings((SETTING_LIZARD_MODE, 0),
                        (SETTING_STEAM_WATCHDOG_ENABLE, 0),
@@ -261,30 +285,43 @@ class DeckController:
 
     def release(self):
         if self.fd is not None:
-            try:
-                self._send_rumble(0, 0)
-            except OSError:
-                pass
-            try:
-                fcntl.ioctl(self.fd, USBDEVFS_RELEASEINTERFACE, struct.pack("I", GAMEPAD_IFACE))
-            except OSError:
-                pass
+            if not self.virtual:
+                try:
+                    self._send_rumble(0, 0)
+                except OSError:
+                    pass
+                try:
+                    fcntl.ioctl(self.fd, USBDEVFS_RELEASEINTERFACE, struct.pack("I", GAMEPAD_IFACE))
+                except OSError:
+                    pass
             os.close(self.fd)
             self.fd = None
-        rebind_all()
+        if not self.virtual:
+             rebind_all()
+
 
     def read(self, timeout_ms: int = 100) -> bytes | None:
         """One raw 64-byte report, or None on timeout. Raises OSError if the device is gone."""
-        data = bytearray(64)
-        buf = (ctypes.c_uint8 * 64).from_buffer(data)
-        arg = bytearray(struct.pack("III4xQ", GAMEPAD_EP, 64, timeout_ms, ctypes.addressof(buf)))
         try:
-            n = fcntl.ioctl(self.fd, USBDEVFS_BULK, arg)
+            if self.virtual:
+                readable, _, _ = select.select([self.fd], [], [], timeout_ms / 1000)
+                if readable:
+                    read_bytes = os.read(self.fd, 64)
+                    if read_bytes:
+                        return read_bytes
+                    raise OSError("Controller disconnected")
+                return None
+            else:
+                data = bytearray(64)
+                buf = (ctypes.c_uint8 * 64).from_buffer(data)
+                arg = bytearray(struct.pack("III4xQ", GAMEPAD_EP, 64, timeout_ms, ctypes.addressof(buf)))
+                n = fcntl.ioctl(self.fd, USBDEVFS_BULK, arg)
+                return bytes(data[:n])
+
         except OSError as e:
             if e.errno == errno.ETIMEDOUT:
                 return None
             raise
-        return bytes(data[:n])
 
     def rumble(self, low: int, high: int, duration: float | None = None):
         """Request motor levels 0..255 (low frequency / left, high frequency / right),

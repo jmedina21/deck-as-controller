@@ -25,6 +25,8 @@ USBDEVFS_BULK = 0xC0185502
 USBDEVFS_CLAIMINTERFACE = 0x8004550F
 USBDEVFS_RELEASEINTERFACE = 0x80045510
 
+HIDIOCSFEATURE = 0xC0414806
+
 # Feature commands and settings registers (see linux drivers/hid/hid-steam.c)
 ID_CLEAR_DIGITAL_MAPPINGS = 0x81
 ID_SET_SETTINGS_VALUES = 0x87
@@ -241,14 +243,23 @@ class DeckController:
         self.fd = None
         self.dev = None
         self.virtual = False
+        self.writable = True
+        self.vibrator = None
         self.lock = threading.Lock()  # serializes control transfers
         self.rumble_wanted = (0, 0)
         self.rumble_applied = (0, 0)
         self.rumble_until: float | None = None  # monotonic time a timed rumble ends
         self.rumble_event = threading.Event()
+        self.rumble_stop = threading.Event()
 
     def grab(self):
         self.dev = find_device()
+        self.writable = True
+        self.rumble_stop.clear()
+        self.rumble_wanted = (0, 0)
+        self.rumble_applied = (0, 0)
+        self.rumble_until = None
+        self.rumble_event.clear()
         if not self.dev:
             self.dev = find_virtual_device()
         if not self.dev:
@@ -257,7 +268,11 @@ class DeckController:
         name = os.path.basename(self.dev)
         try:
             if self.virtual:
-                self.fd = os.open(f"/dev/{name}", os.O_RDONLY)
+                try:
+                    self.fd = os.open(f"/dev/{name}", os.O_RDWR)
+                except PermissionError:
+                    self.fd = os.open(f"/dev/{name}", os.O_RDONLY)
+                    self.writable = False
             else:
                 for i in HID_INTERFACES:
                     iface = f"{name}:1.{i}"
@@ -269,7 +284,9 @@ class DeckController:
                 self.fd = os.open(f"/dev/bus/usb/{bus:03d}/{devnum:03d}", os.O_RDWR)
                 fcntl.ioctl(self.fd, USBDEVFS_CLAIMINTERFACE, struct.pack("I", GAMEPAD_IFACE))
                 self.configure()
-                threading.Thread(target=self._rumble_loop, daemon=True, name="deck-rumble").start()
+            if self.writable:
+                self.vibrator = threading.Thread(target=self._rumble_loop, daemon=True, name="deck-rumble")
+                self.vibrator.start()
         except Exception:
             self.release()
             raise
@@ -284,12 +301,17 @@ class DeckController:
                        (SETTING_IMU_MODE, IMU_SEND_RAW_ACCEL_GYRO))
 
     def release(self):
+        if self.vibrator and self.vibrator.is_alive():
+            self.rumble_stop.set()
+            self.rumble_event.set()
+            self.vibrator.join()
+        self.vibrator = None
         if self.fd is not None:
+            try:
+                self._send_rumble(0, 0)
+            except OSError:
+                pass
             if not self.virtual:
-                try:
-                    self._send_rumble(0, 0)
-                except OSError:
-                    pass
                 try:
                     fcntl.ioctl(self.fd, USBDEVFS_RELEASEINTERFACE, struct.pack("I", GAMEPAD_IFACE))
                 except OSError:
@@ -331,10 +353,12 @@ class DeckController:
         self.rumble_event.set()
 
     def _rumble_loop(self):
-        while self.fd is not None:
+        while not self.rumble_stop.is_set():
             until = self.rumble_until
             self.rumble_event.wait(timeout=max(0.0, until - time.monotonic()) if until else 1)
             self.rumble_event.clear()
+            if self.rumble_stop.is_set():
+                break
             if self.rumble_until and time.monotonic() >= self.rumble_until:
                 self.rumble_wanted, self.rumble_until = (0, 0), None
             wanted = self.rumble_wanted
@@ -344,7 +368,7 @@ class DeckController:
                     self.rumble_applied = wanted
                 except OSError:
                     pass
-            time.sleep(self.RUMBLE_INTERVAL)
+            self.rumble_stop.wait(self.RUMBLE_INTERVAL)
 
     def click_pulse(self, left: bool):
         """Short haptic tick on a trackpad, like Steam gives when a pad is clicked."""
@@ -367,10 +391,16 @@ class DeckController:
     def _feature(self, cmd: bytes):
         data = bytearray(64)
         data[:len(cmd)] = cmd
-        buf = (ctypes.c_uint8 * 64).from_buffer(data)
-        # SET_REPORT, feature report 0, gamepad interface
-        arg = struct.pack("BBHHHI4xQ", 0x21, 0x09, 0x0300, GAMEPAD_IFACE, 64, 500, ctypes.addressof(buf))
+        if self.virtual:
+            data = bytearray([0]) + data
+        else:
+            buf = (ctypes.c_uint8 * 64).from_buffer(data)
+            # SET_REPORT, feature report 0, gamepad interface
+            arg = struct.pack("BBHHHI4xQ", 0x21, 0x09, 0x0300, GAMEPAD_IFACE, 64, 500, ctypes.addressof(buf))
         with self.lock:
-            if self.fd is None:
+            if self.fd is None or not self.writable:
+                return
+            if self.virtual:
+                fcntl.ioctl(self.fd, HIDIOCSFEATURE, data)
                 return
             fcntl.ioctl(self.fd, USBDEVFS_CONTROL, arg)

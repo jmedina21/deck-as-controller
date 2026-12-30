@@ -3,17 +3,18 @@
 // system level isn't enough: Steam then gets stuck on its sleep animation. So the sleep
 // timers are set to "never" while connected and put back afterwards.
 //
-// The timers are fields 24003 (on battery) and 24004 (plugged in), in seconds, of the
-// settings Steam hands out with RegisterForSettingsArrayChanges and takes with SetSetting
-// (same fields DeckyInhibitScreenSaver uses). 0 means never.
+// The timers are fields of the settings Steam hands out with RegisterForSettingsArrayChanges
+// and takes with SetSetting, in seconds. 0 means never. The screensaver has its own.
+// The daemon also asks Steam to stay awake (see sdcd/inhibit.py).
 
-const BATTERY = 24003;
-const PLUGGED = 24004;
+const SUSPEND = [24003, 24004]; // on battery, plugged in
+const SCREENSAVER = [24008, 24009];
+const FIELDS = [...SUSPEND, ...SCREENSAVER];
 // The user's own timers while we hold them at 0, so a crash or a restart doesn't leave the
 // Deck never sleeping.
 const BACKUP_KEY = "deck-as-controller.sleepTimers";
 
-type Timers = { battery: number; plugged: number };
+type Timers = Record<number, number>; // field -> seconds
 
 function varint(n: number): number[] {
     const out = [];
@@ -26,21 +27,22 @@ function varint(n: number): number[] {
     return out;
 }
 
-function readTimers(): Promise<Timers | null> {
+// The timers Steam reports. Older clients have no screensaver ones.
+function readTimers(): Promise<Timers> {
     return new Promise((resolve) => {
         // Steam may call back before Register returns, so don't touch the handle in there.
         let done = false;
-        const finish = (t: Timers | null) => {
+        const found: Timers = {};
+        const finish = () => {
             if (done) return;
             done = true;
             setTimeout(() => handle.unregister(), 0);
-            resolve(t);
+            resolve(found);
         };
-        setTimeout(() => finish(null), 3000);
+        setTimeout(finish, 3000);
         const handle = SteamClient.Settings.RegisterForSettingsArrayChanges((buf) => {
             if (done) return;
             const b = new Uint8Array(buf);
-            const found: Record<number, number> = {};
             let i = 0;
             const read = () => {
                 let r = 0, shift = 0, x;
@@ -55,7 +57,7 @@ function readTimers(): Promise<Timers | null> {
                 const key = read(), field = Math.floor(key / 8), wire = key % 8;
                 if (wire === 0) {
                     const v = read();
-                    if (field === BATTERY || field === PLUGGED) found[field] = v;
+                    if (FIELDS.includes(field)) found[field] = v;
                 } else if (wire === 1) i += 8;
                 else if (wire === 2) {
                     const len = read();  // not i += read(): that adds to i from before the read
@@ -64,21 +66,21 @@ function readTimers(): Promise<Timers | null> {
                 else if (wire === 5) i += 4;
                 else break;
             }
-            finish(BATTERY in found && PLUGGED in found
-                ? { battery: found[BATTERY], plugged: found[PLUGGED] } : null);
+            if (FIELDS.every((f) => f in found)) finish(); // else wait for more until the timeout
         });
     });
 }
 
 async function writeTimers(t: Timers) {
-    const bytes = [...varint(BATTERY << 3), ...varint(t.battery),
-                   ...varint(PLUGGED << 3), ...varint(t.plugged)];
+    const bytes = Object.entries(t).flatMap(([f, v]) => [...varint(Number(f) << 3), ...varint(v)]);
     await SteamClient.Settings.SetSetting(btoa(String.fromCharCode(...bytes)));
 }
 
 function loadBackup(): Timers | null {
     try {
-        return JSON.parse(localStorage.getItem(BACKUP_KEY) || "null");
+        const b = JSON.parse(localStorage.getItem(BACKUP_KEY) || "null");
+        // Saved by 0.6.8 or older, which only had the suspend timers.
+        return b && "battery" in b ? { [SUSPEND[0]]: b.battery, [SUSPEND[1]]: b.plugged } : b;
     } catch {
         return null;
     }
@@ -92,9 +94,13 @@ export function keepAwake(on: boolean) {
         const backup = loadBackup();
         if (on && !backup) {
             const timers = await readTimers();
-            if (!timers || (timers.battery === 0 && timers.plugged === 0)) return;
-            localStorage.setItem(BACKUP_KEY, JSON.stringify(timers));
-            await writeTimers({ battery: 0, plugged: 0 });
+            if (!SUSPEND.every((f) => f in timers)) {
+                console.warn("Deck as Controller: Steam didn't report its sleep timers", timers);
+            }
+            const running = Object.entries(timers).filter(([, v]) => v > 0);
+            if (!running.length) return;
+            localStorage.setItem(BACKUP_KEY, JSON.stringify(Object.fromEntries(running)));
+            await writeTimers(Object.fromEntries(running.map(([f]) => [f, 0])));
         } else if (!on && backup) {
             await writeTimers(backup);
             localStorage.removeItem(BACKUP_KEY);

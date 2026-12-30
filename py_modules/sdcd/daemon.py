@@ -28,6 +28,7 @@ from gi.repository import GLib
 
 from . import bluez, hid, usb
 from .deck import DeckController, DeckInput, SharedInput, rebind_all
+from .inhibit import KeepAwake
 from .profiles import DEFAULT_PROFILE, Battery, Encoder, get_profile, profile_list
 
 log = logging.getLogger("sdcd")
@@ -40,6 +41,11 @@ BATTERY = "/sys/class/power_supply/BAT1"
 BT_ADDRESS = "/sys/class/bluetooth/hci0/address"
 RUNTIME_OPTIONS = ("screen_off", "pad_haptics", "qam_to_host", "keep_awake", "switch_deck_layout")
 USB_POLL = 0.5  # seconds between checks for a computer on the USB cable
+
+
+def time_asleep() -> float:
+    """Seconds the Deck has been suspended since it started."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
 
 
 class Hosts:
@@ -128,6 +134,8 @@ class Daemon:
         self.target: str | None = next(
             (h["address"] for h in self.hosts.items if h["profile"] == self.profile.id), None)
         self.stats_since = time.monotonic()
+        self.keep_awake = KeepAwake()
+        self.asleep = time_asleep()
 
     # ---- IPC -------------------------------------------------------------
 
@@ -177,6 +185,7 @@ class Daemon:
                 self.options.update({k: v for k, v in msg.items() if k in RUNTIME_OPTIONS})
                 if self.encoder:
                     self.encoder.set_options(self.options)
+                self._sync_keep_awake()
                 self.emit_state()
         self.stop("plugin went away")
 
@@ -252,11 +261,16 @@ class Daemon:
             self.link.close()
         GLib.idle_add(self.loop.quit)
 
+    def _sync_keep_awake(self):
+        """Keep the Deck awake while connected, if the option is on."""
+        self.keep_awake.set(self.link is not None and self.options["keep_awake"])
+
     def _cleanup(self):
         if self.link:
             self.link.close()
         if self.session_thread:
             self.session_thread.join(timeout=3)
+        self.keep_awake.set(False)
         rebind_all()
         if self.usb:
             if self.usb_fd is not None:
@@ -275,6 +289,10 @@ class Daemon:
         """Every 2 s: expire the pairing window, refresh battery, log link stats, update UI."""
         if self.adapter and self.adapter.pairing_until and not self.adapter.pairing_open():
             self.adapter.close_pairing()
+        asleep = time_asleep()
+        if asleep - self.asleep > 1:
+            log.warning("the Deck was suspended for %.0f s", asleep - self.asleep)
+        self.asleep = asleep
         self.tick_count += 1
         if self.tick_count % 5 == 0:  # every 10 s
             self.battery = read_battery()
@@ -417,6 +435,7 @@ class Daemon:
             link.close()
         else:
             self.screen_off = self.options["screen_off"]
+            self._sync_keep_awake()
             self.emit_state()
             threading.Thread(target=self._read_deck, args=(link, deck, latest), daemon=True,
                              name="deck-reader").start()
@@ -431,6 +450,7 @@ class Daemon:
                 self.link = None
                 self.encoder = None
                 self.link_name = ""
+            self._sync_keep_awake()
             log.info("disconnected from %s%s", name,
                      " (host removed the pairing)" if link.unplugged
                      else " (by host)" if link.closed_by_host else "")

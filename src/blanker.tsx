@@ -13,12 +13,19 @@ const toggleScreen = callable<[], void>("toggle_screen");
 let savedBrightness: number | null = null;
 let lastBrightness = 1;
 
-const brightnessListener = SteamClient.System.Display.RegisterForBrightnessChanges((b) => {
-  if (savedBrightness === null) lastBrightness = b.flBrightness;
-});
+// This runs while the plugin is being imported, so an error here would keep the whole plugin
+// from loading. If a Steam update changes this API, only the backlight dimming is lost.
+let brightnessListener: { unregister: () => void } | null = null;
+try {
+  brightnessListener = SteamClient.System.Display.RegisterForBrightnessChanges((b) => {
+    if (savedBrightness === null) lastBrightness = b.flBrightness;
+  });
+} catch (e) {
+  console.warn("Deck as Controller: brightness API unavailable", e);
+}
 
 function dim() {
-  if (savedBrightness !== null) return;
+  if (!brightnessListener || savedBrightness !== null) return;
   savedBrightness = lastBrightness;
   SteamClient.System.Display.SetBrightness(0);
 }
@@ -32,7 +39,7 @@ function undim() {
 /** Call when the plugin unloads. */
 export function disposeBlanker() {
   undim();
-  brightnessListener.unregister();
+  brightnessListener?.unregister();
 }
 
 export function ScreenBlanker() {

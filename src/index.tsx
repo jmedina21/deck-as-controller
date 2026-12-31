@@ -11,6 +11,7 @@ import {
     ToggleField,
     showModal,
     staticClasses,
+    getFocusNavController,
 } from "@decky/ui";
 import {
     addEventListener,
@@ -601,11 +602,25 @@ function Content() {
 
 export default definePlugin(() => {
     let lastState: State["state"] = "off";
+    let navigationBlocker: { Unregister: () => void; } | null = null;
+
+    function disableNavigation() {
+        console.log("Blocking nav controller...");
+        navigationBlocker = getFocusNavController().SetCatchAllGamepadInput(() => true);
+    }
+
+    function enableNavigation() {
+        navigationBlocker?.Unregister();
+        navigationBlocker = null;
+    }
+
+
     // Also puts the sleep timers back if Steam or the plugin went down while connected.
     getState().then((s) => keepAwake(s.state === "connected" && s.options.keep_awake));
     const stateListener = addEventListener<[State]>("state", (s) => {
         keepAwake(s.state === "connected" && s.options.keep_awake);
         if (s.state === "connected" && lastState !== "connected") {
+            disableNavigation();
             // The Deck's controller now belongs to the host, so the menu can't be used anyway.
             Navigation.CloseSideMenus();
             toaster.toast({
@@ -613,6 +628,7 @@ export default definePlugin(() => {
                 body: `Connected to ${s.host}`,
             });
         } else if (lastState === "connected" && s.state !== "connected") {
+            enableNavigation();
             toaster.toast({
                 title: "Deck as Controller",
                 body: "Disconnected",
@@ -633,6 +649,7 @@ export default definePlugin(() => {
         content: <Content />,
         icon: <FaGamepad />,
         onDismount() {
+            enableNavigation();
             keepAwake(false);
             routerHook.removeGlobalComponent("DeckAsControllerBlanker");
             disposeBlanker();
